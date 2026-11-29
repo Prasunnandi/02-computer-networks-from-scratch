@@ -1,0 +1,233 @@
+# Day 70: OpenSSL CLI: Handshake Probing, PKI Diagnostics & CSRs
+
+While automated libraries and reverse proxies manage cryptography in production, systems engineers and site reliability engineers (SREs) rely on the **OpenSSL Command-Line Interface (CLI)** to diagnose broken handshakes, generate private keys, construct Certificate Signing Requests (CSRs), inspect ASN.1 structures, and debug cipher negotiation failures. This masterclass serves as an exhaustive reference and practical laboratory for industrial cryptographic diagnostic tools.
+
+---
+
+## 1. The OpenSSL CLI Architecture
+
+The OpenSSL binary (`openssl`) is structured as a suite of specialized cryptographic utilities:
+
+| Command Category | Subcommand | Core Purpose |
+| :--- | :--- | :--- |
+| **Diagnostics & Probing** | `s_client` | Interactive TLS client; tests handshakes, cipher suites, ALPN, SNI |
+| **Server Simulation** | `s_server` | Ephemeral TLS server; validates client certificate authentication |
+| **Key Generation** | `genpkey` | Modern replacement for `genrsa`; generates RSA, ECDSA, Ed25519 keys |
+| **CSR Operations** | `req` | Generates and verifies PKCS#10 Certificate Signing Requests |
+| **Certificate Inspection** | `x509` | Displays, verifies, and transforms X.509 DER/PEM certificates |
+| **ASN.1 Deconstruction** | `asn1parse` | Dumps raw TLV byte structures for deep protocol analysis |
+
+---
+
+## 2. Advanced TLS Probing with `openssl s_client`
+
+The `s_client` utility is the single most powerful diagnostic tool for debugging network encryption.
+
+### Essential Diagnostic Invocations
+```bash
+# 1. Standard probe with Server Name Indication (SNI) and ALPN
+openssl s_client -connect api.example.com:443 -servername api.example.com -alpn h2,http/1.1
+
+# 2. Strict TLS 1.3 verification (Dumps complete peer certificate chain)
+openssl s_client -connect example.com:443 -tls1_3 -showcerts
+
+# 3. Test for specific cipher suite support (e.g. testing ChaCha20)
+openssl s_client -connect example.com:443 -ciphersuites TLS_CHACHA20_POLY1305_SHA256
+
+# 4. Probe OCSP Stapling support
+openssl s_client -connect example.com:443 -status -tlsextdebug
+```
+
+### Decoding Key `s_client` Output Indicators
+- **`Verify return code: 0 (ok)`**: The full certificate chain validates back to a trusted local root CA in `/etc/ssl/certs`.
+- **`Verify return code: 21 (unable to verify the first certificate)`**: The server forgot to bundle intermediate CA certificates!
+- **`Cipher: TLS_AES_256_GCM_SHA384`**: Confirms active negotiated cipher suite.
+- **`ALPN protocol: h2`**: Confirms HTTP/2 protocol negotiation succeeded during the TLS handshake.
+
+---
+
+---
+
+## 3. Mathematical Foundations of Key Generation & CSR Signatures
+
+When `openssl req` generates a PKCS#10 request, it proves possession of the private key by signing the request metadata ($M_{\text{req}}$) using either RSA or ECDSA.
+
+### 1. RSA Key Generation Complexity & Miller-Rabin Primality
+Generating an RSA key of $n = p \cdot q$ ($2048$ bits) requires generating two large random primes $p, q$ of 1024 bits each. The density of primes around $N = 2^{1024}$ is governed by the Prime Number Theorem:
+$$\pi(N) \approx \frac{N}{\ln(N)} \implies \text{Probability that a random odd integer is prime} \approx \frac{2}{\ln(2^{1024})} \approx \frac{1}{355}$$
+OpenSSL tests candidate integers using $k$ rounds of the **Miller-Rabin** probabilistic primality test, bounding the error probability to at most:
+$$P(\text{Composite Accepted as Prime}) \le 4^{-k}$$
+
+### 2. ECDSA secp256r1 CSR Signature & Verification
+For ECDSA keys, the client generates a per-signature random nonce $k \in [1, n-1]$ and computes public point $R = k \cdot G = (x_1, y_1)$ with $r = x_1 \pmod{n}$.
+The signature scalar $s$ is computed as:
+$$s = k^{-1} \big( \text{SHA256}(M_{\text{req}}) + r \cdot d_A \big) \pmod{n}$$
+
+When OpenSSL verifies the CSR (`openssl req -verify`), it computes:
+$$u_1 = \text{SHA256}(M_{\text{req}}) \cdot s^{-1} \pmod{n}, \quad u_2 = r \cdot s^{-1} \pmod{n}$$
+$$\text{Verification Point: } P = u_1 \cdot G + u_2 \cdot Q_A = (x_v, y_v)$$
+$$\text{Signature is VALID} \iff x_v \equiv r \pmod{n}$$
+
+---
+
+## 4. Kernel & CLI C Struct: PKCS#10 Certificate Request
+
+When generating a Certificate Signing Request (CSR), OpenSSL serializes the public key, domain metadata, and signature using `struct X509_req_st` (`crypto/x509/x509.h`):
+
+```c
+struct X509_req_info_st {
+    ASN1_INTEGER            *version;  /* PKCS#10 version (always 0) */
+    X509_NAME               *subject;  /* Subject Distinguished Name (DN) */
+    X509_PUBKEY             *pubkey;   /* Public key to be signed by CA */
+    STACK_OF(X509_ATTRIBUTE)*attributes;/* Extensions: Subject Alternative Names */
+};
+
+struct X509_req_st {
+    struct X509_req_info_st *req_info; /* To-Be-Signed (TBS) request data */
+    X509_ALGOR              *sig_alg;  /* Signature algorithm (e.g. sha256WithRSAEncryption) */
+    ASN1_BIT_STRING         *signature;/* Digital signature generated by client private key */
+};
+```
+
+---
+
+## 5. Production Runbook: Generating ECDSA Keys, CSRs, and Self-Signed CAs
+
+### Step 1: Generate a Secure Private Key (ECDSA Curve25519 or secp256r1)
+```bash
+# Generate secp256r1 (P-256) private key with 256 bits of security:
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out server.key
+chmod 600 server.key
+```
+
+### Step 2: Create a Multi-Domain CSR with SAN Extensions
+Modern browsers reject CSRs lacking the `subjectAltName` extension. We configure OpenSSL via a temporary config file:
+
+```ini
+[ req ]
+default_bits       = 256
+distinguished_name = req_distinguished_name
+req_extensions     = req_ext
+prompt             = no
+
+[ req_distinguished_name ]
+C  = US
+ST = California
+L  = San Francisco
+O  = Enterprise Infrastructure Corp
+CN = api.internal.net
+
+[ req_ext ]
+subjectAltName = @alt_names
+
+[ alt_names ]
+DNS.1 = api.internal.net
+DNS.2 = *.api.internal.net
+IP.1  = 10.0.0.1
+```
+
+Generate the CSR:
+```bash
+openssl req -new -key server.key -out server.csr -config openssl_san.cnf
+```
+
+### Step 3: Inspect the Generated CSR
+```bash
+openssl req -in server.csr -noout -text -verify
+```
+The output confirms:
+- `verify OK`: The CSR's embedded signature was successfully validated using the embedded public key, proving the requester possesses the private key!
+- `Requested Extensions`: Confirms `DNS:api.internal.net`, `DNS:*.api.internal.net`, and `IP Address:10.0.0.1` are present.
+
+---
+
+## 6. Compilable C Implementation: Automated Certificate Expiry Checker
+
+The following program parses raw certificate dates and verifies remaining validity in C.
+
+Compile with: `gcc -O2 -Wall -Wextra cert_expiry_check.c -o cert_expiry_check`
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+struct cert_lifespan {
+    time_t not_before;
+    time_t not_after;
+};
+
+void evaluate_cert_health(const struct cert_lifespan *cert, time_t now) {
+    if (now < cert->not_before) {
+        printf("[Status] INACTIVE: Certificate is not yet valid (clock skew?)
+");
+        return;
+    }
+
+    if (now > cert->not_after) {
+        printf("[Status] CRITICAL: Certificate has EXPIRED!
+");
+        return;
+    }
+
+    double seconds_left = difftime(cert->not_after, now);
+    double days_left = seconds_left / 86400.0;
+
+    printf("[Status] HEALTHY: Certificate is valid.
+");
+    printf("  Remaining Lifetime: %.1f days (%.0f seconds)
+", days_left, seconds_left);
+
+    if (days_left < 30.0) {
+        printf("  [ALERT] Certificate expires in less than 30 days! Trigger renewal.
+");
+    }
+}
+
+int main(void) {
+    time_t now = time(NULL);
+
+    struct cert_lifespan prod_cert = {
+        .not_before = now - (60 * 86400),       /* Issued 60 days ago */
+        .not_after = now + (20 * 86400)         /* Expires in 20 days */
+    };
+
+    printf("=== Production Certificate Expiry Telemetry ===
+");
+    evaluate_cert_health(&prod_cert, now);
+
+    return EXIT_SUCCESS;
+}
+```
+
+---
+
+## 7. Production Post-Mortem: The Missing Intermediate Chain Outage
+
+In 2021, an enterprise banking portal updated its web certificate at 23:00 on a Friday. Immediately, mobile banking apps reported catastrophic `SSLHandshakeException` network failures across Android and iOS devices, despite the web server operating normally when tested from the administrator's desktop browser!
+
+### The Diagnostic Investigation
+The on-call SRE probed the production server using `openssl s_client`:
+```bash
+openssl s_client -connect api.bank.com:443 -servername api.bank.com
+```
+The output immediately exposed the failure:
+```text
+Certificate chain
+ 0 s:CN = api.bank.com
+   i:C = US, O = Let's Encrypt, CN = R3
+Verify return code: 21 (unable to verify the first certificate)
+```
+
+### The Root Cause: Incomplete Certificate Bundle
+- Desktop web browsers (like Google Chrome) maintain local certificate caches and execute automated AIA fetching to download missing intermediate certificates in the background.
+- Mobile banking SDKs (Java Android and iOS Network Framework) strictly disable background network AIA fetching for security and latency reasons.
+- The web administrator had configured NGINX with `ssl_certificate /etc/ssl/cert.pem` (containing only the leaf certificate) instead of `fullchain.pem` (containing the leaf certificate concatenated with the Intermediate CA certificate).
+
+### The Remediation
+1. Update NGINX configuration to always point to the full certificate bundle:
+   ```nginx
+   ssl_certificate /etc/letsencrypt/live/api.bank.com/fullchain.pem;
+   ssl_certificate_key /etc/letsencrypt/live/api.bank.com/privkey.pem;
+   ```
+2. Embed automated CI/CD pipeline health checks executing `openssl s_client -showcerts` and asserting `Verify return code: 0 (ok)` before allowing any DNS traffic shift to new infrastructure.
